@@ -114,6 +114,9 @@ pub fn details(pkg: &Package) -> Details {
                     .unwrap_or_default()
             };
             d.used_by = list("Required By");
+            if !d.used_by.is_empty() {
+                d.blocked = Some(format!("Pacman won't remove it while these packages need it: {}. Uninstall them first.", d.used_by.join(", ")));
+            }
             d.used_by.extend(list("Optional For").into_iter().map(|p| format!("{p} (optional)")));
             d.depends_on = list("Depends On");
             for k in ["URL", "Packager", "Licenses", "Install Reason", "Install Date"] {

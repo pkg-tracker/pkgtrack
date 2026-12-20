@@ -600,12 +600,13 @@ impl App {
             }
             let action = Action { label: "Uninstall".into(), kind: ActionKind::Remove(vec![p.clone()]), confirm: Some(q) };
             confirm = self.confirm_box(&action);
+            let blocked = d.blocked.is_some();
             actions = actions.push(
                 button(text("Uninstall").size(14))
                     .padding([9, 16])
                     .style(button::danger)
-                    .on_press_maybe((!busy && confirm.is_none()).then(|| Message::RunAction(action)))
-                    .tip("Remove this package (you confirm first)"),
+                    .on_press_maybe((!busy && !blocked && confirm.is_none()).then(|| Message::RunAction(action)))
+                    .tip(if blocked { "Package Tracker can't remove this app; the reason is shown here" } else { "Remove this package (you confirm first)" }),
             );
         }
         actions = actions.push(
@@ -761,6 +762,150 @@ impl App {
         popup_frame(col.into())
     }
 
+    pub(crate) fn settings_view(&self) -> Element<'_, Message> {
+        use crate::SettingsTab;
+        let tab = self.settings_tab.unwrap_or(SettingsTab::View);
+        let body = match tab {
+            SettingsTab::View => self.settings_look(),
+            SettingsTab::Configuration => self.settings_configuration(),
+        };
+        let col = column![
+            text("Settings").size(24).font(BOLD),
+            row![
+                crate::tab_button("View", tab == SettingsTab::View, Message::SetSettingsTab(SettingsTab::View)),
+                crate::tab_button("Configuration", tab == SettingsTab::Configuration, Message::SetSettingsTab(SettingsTab::Configuration)),
+            ]
+            .spacing(6),
+            body,
+            row![
+                muted("Changes are saved right away.".into()).size(12),
+                space::horizontal(),
+                button(text("Close").size(14)).padding([9, 16]).style(button::primary).on_press(Message::CloseSettings).tip("Close (Esc)"),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(16);
+        popup_frame(col.into())
+    }
+
+    fn settings_look(&self) -> Element<'_, Message> {
+        use crate::settings::{parse_hex, Scale, Slot};
+        let s = &self.settings;
+        let label = |t: &'static str| text(t).size(14).width(Length::Fixed(200.0));
+        let mut col = Column::new()
+            .spacing(12)
+            .push(section_title("THEME"))
+            .push(
+                row![
+                    label("Theme"),
+                    iced::widget::pick_list(iced::Theme::ALL, Some(&s.theme), Message::PickTheme).padding(8).text_size(14),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .push(
+                row![
+                    label("Size of text and buttons"),
+                    iced::widget::pick_list(&Scale::ALL[..], Some(s.scale), Message::SetScale).padding(8).text_size(14),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .push(section_title("COLORS"))
+            .push(muted("Click a color, or type one such as #1e66f5. Leave it empty to use the theme's own. Choosing a theme resets background and text.".into()).size(12));
+        for slot in Slot::ALL {
+            let typed = &self.color_inputs[slot as usize];
+            let mut swatches = row![].spacing(6);
+            for p in slot.presets() {
+                let Some(c) = parse_hex(p) else { continue };
+                let chosen = s.color(slot) == Some(c);
+                swatches = swatches.push(
+                    button(space::horizontal())
+                        .width(Length::Fixed(26.0))
+                        .height(Length::Fixed(26.0))
+                        .on_press(Message::SetColor(slot, p.to_string()))
+                        .style(move |t: &iced::Theme, _| {
+                            let pal = t.extended_palette();
+                            let (width, color) =
+                                if chosen { (3.0, pal.background.base.text) } else { (1.0, pal.background.strong.color) };
+                            button::Style {
+                                background: Some(c.into()),
+                                border: iced::Border { radius: 6.0.into(), width, color },
+                                ..Default::default()
+                            }
+                        })
+                        .tip(*p),
+                );
+            }
+            let now = s.shown(slot);
+            col = col.push(
+                column![
+                    row![
+                        text(slot.label()).size(14),
+                        iced::widget::container(Space::new().width(40).height(14)).style(move |t: &iced::Theme| iced::widget::container::Style {
+                            background: Some(now.into()),
+                            border: iced::Border { radius: 4.0.into(), width: 1.0, color: t.extended_palette().background.strong.color },
+                            ..Default::default()
+                        }),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        swatches,
+                        text_input("theme's own", typed)
+                            .on_input(move |v| Message::SetColor(slot, v))
+                            .padding(6)
+                            .size(13)
+                            .width(Length::Fixed(120.0)),
+                        button(text("Reset").size(12))
+                            .style(button::secondary)
+                            .on_press_maybe((!typed.is_empty()).then(|| Message::SetColor(slot, String::new())))
+                            .tip("Use the theme's own color"),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+            );
+            if !typed.trim().is_empty() && parse_hex(typed).is_none() {
+                col = col.push(muted("Not a color yet: use # and six digits or letters a-f.".into()).size(12));
+            }
+        }
+        col.push(
+            button(text("Reset everything on this tab").size(13))
+                .style(button::secondary)
+                .on_press(Message::ResetView)
+                .tip("Back to the original theme, colors and size"),
+        )
+        .into()
+    }
+
+    fn settings_configuration(&self) -> Element<'_, Message> {
+        let help = |s: &'static str| muted(s.into()).size(12);
+        let check = |on: bool, label: &'static str, msg: fn(bool) -> Message| {
+            iced::widget::checkbox(on).label(label).on_toggle(msg).size(18).text_size(14)
+        };
+        column![
+            section_title("PASSWORD"),
+            check(self.settings.password_once, "Ask for my password only the first time", Message::TogglePasswordOnce),
+            help(if self.settings.password_once {
+                "You enter your password once. After that, Package Tracker keeps administrator access until you close it or \
+                 turn this off. Your password is not stored, and you still confirm each change."
+            } else {
+                "Your password is asked for every time something needs administrator access. This is the safer choice."
+            }),
+            help(
+                "While access is kept, anyone using this computer with Package Tracker open can change the system without \
+                 your password. Some Flatpak changes have their own prompt, which your system controls.",
+            ),
+            section_title("UPDATES"),
+            check(self.notify_on, "Daily update notification", Message::ToggleNotify),
+            help("Show a notification once a day when updates are available, even when this app is closed."),
+            check(self.app_update_check, "Check for app updates at startup", Message::ToggleAppUpdateCheck),
+            help("Ask GitHub whether a newer version of Package Tracker is out. Nothing about your computer is sent."),
+        ]
+        .spacing(10)
+        .into()
+    }
+
     pub(crate) fn about_view(&self) -> Element<'_, Message> {
         let repo = format!("https://github.com/{}", crate::update::repo());
         let point = |s: &'static str| row![text("•").size(13), text(s).size(13)].spacing(8);
@@ -778,6 +923,24 @@ impl App {
                     muted(format!("Version {}", crate::update::CURRENT)).size(14),
                 ]
                 .spacing(4),
+            )
+            .push(
+                row![
+                    button(text("Check for updates").size(14))
+                        .padding([9, 16])
+                        .style(button::primary)
+                        .on_press_maybe((self.about_check != crate::AboutCheck::Checking).then_some(Message::CheckAppUpdate))
+                        .tip("Ask GitHub whether a newer version of Package Tracker is out"),
+                    match &self.about_check {
+                        crate::AboutCheck::Idle => text(""),
+                        crate::AboutCheck::Checking => text("Checking…"),
+                        crate::AboutCheck::UpToDate => text("You have the latest version.").style(text::success),
+                        crate::AboutCheck::Failed(e) => text(format!("Couldn't check for updates: {e}")).style(text::danger),
+                    }
+                    .size(13),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
             )
             .push(text(env!("CARGO_PKG_DESCRIPTION")).size(14))
             .push(section_title("WHAT IT DOES"))
@@ -809,8 +972,8 @@ impl App {
                 env!("CARGO_PKG_LICENSE")
             )).size(13))
             .push(muted(
-                "Privacy: Package Tracker itself only contacts GitHub, once at startup, to check for a new version \
-                 (you can turn that off). Nothing about your computer is sent. Your package managers reach their own servers as usual.".into(),
+                "Privacy: Package Tracker itself only contacts GitHub, to check for a new version: once at startup \
+                 (you can turn that off) and when you press Check for updates. Nothing about your computer is sent. Your package managers reach their own servers as usual.".into(),
             ).size(12))
             .push(
                 row![

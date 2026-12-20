@@ -3,6 +3,7 @@ mod apt;
 pub mod manual;
 pub mod flatpak;
 mod pacman;
+pub mod root;
 mod rpm;
 pub mod search;
 mod snap;
@@ -65,16 +66,22 @@ pub fn run_privileged(args: &[&str]) -> Result<String> {
     // this Command never arrive. APT/dpkg must not wait for answers on a
     // terminal we don't have, so pass the setting through `env`.
     let apt = matches!(args.first(), Some(&("apt" | "apt-get" | "dpkg" | "sh")));
-    let mut cmd = Command::new("pkexec");
-    if apt {
-        cmd.args(["env", "DEBIAN_FRONTEND=noninteractive"]);
-    }
-    cmd.args(args);
-    let (code, log) = output::stream(cmd, &format!("sudo {}", output::shell_words(args)))
-        .context("failed to start pkexec (is polkit installed?)")?;
+    let mut full: Vec<&str> = if apt { vec!["env", "DEBIAN_FRONTEND=noninteractive"] } else { Vec::new() };
+    full.extend_from_slice(args);
+    let shown = format!("sudo {}", output::shell_words(args));
+    let kept = root::kept();
+    let (code, log) = if kept {
+        output::push(format!("$ {shown}"));
+        root::run(&full)?
+    } else {
+        let mut cmd = Command::new("pkexec");
+        cmd.args(&full);
+        output::stream(cmd, &shown).context("failed to start pkexec (is polkit installed?)")?
+    };
     match code {
         Some(0) => Ok(log),
-        Some(126) | Some(127) => bail!("Authorization was cancelled or denied."),
+        // From pkexec itself; a kept session reports a refusal as an error above.
+        Some(126) | Some(127) if !kept => bail!("Authorization was cancelled or denied."),
         c => bail!("{}Command failed ({c:?}):\n{}", hint(&log), tail(&log, 15)),
     }
 }
@@ -337,6 +344,12 @@ pub mod output {
             .join(" ")
     }
 
+    /// A line as a terminal would end up showing it: without the line break,
+    /// and only the last state of a progress bar that redraws with \r.
+    pub(super) fn last_state(line: &str) -> &str {
+        line.trim_end_matches(['\n', '\r']).rsplit('\r').next().unwrap_or("")
+    }
+
     /// Read a pipe line by line, showing each line and keeping all of it.
     /// Progress bars redraw with \r; only the last state of a line is shown.
     fn pump(r: impl Read, keep: &Mutex<String>) {
@@ -344,7 +357,7 @@ pub mod output {
         let mut buf = Vec::new();
         while r.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
             let text = String::from_utf8_lossy(&buf);
-            let line = text.trim_end_matches(['\n', '\r']).rsplit('\r').next().unwrap_or("").to_string();
+            let line = last_state(&text).to_string();
             if let Ok(mut k) = keep.lock() {
                 k.push_str(&line);
                 k.push('\n');

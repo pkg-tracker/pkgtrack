@@ -17,10 +17,12 @@ Package Tracker is a fast, native desktop app (Rust + [iced](https://iced.rs)) f
 
 - **One list for everything**: packages, desktop apps, runtimes and (optionally) libraries from every package manager, with size and install date
 - **Safe uninstall**: a verdict on every package (*Safe to remove* / *Remove with care* / *Don't remove*) with the reasons, and a dry run of what else would be removed
+- **Apps installed by hand**: programs in `/usr/local/bin` (from `make install` and similar) and apps with their own folder in your home can be uninstalled too, after a warning that shows what will be removed
 - **What uses it**: reverse dependencies, Flatpak apps using a runtime, snaps using a base, and running processes
 - **Updates**: update one package, tick several and **Update selected**, or **Update all**, with one password prompt; optional daily update notification
 - **Install new software**: one search across every source, showing privacy flags, sandbox permissions and the extra packages it pulls in, before you install; plus AppImage installation into your app menu
 - **Suggestions**: system problems with one-click fixes (unfinished installs, drivers that fail to build for a new kernel, failed services, low disk space, pending restart), apps you don't use, apps installed twice and which copy to keep, and safe cleanups (unused dependencies, leftover configs, old Snap revisions, data of removed apps)
+- **Settings**: themes, your own colors and text size, and whether to ask for your password every time or only the first time while the app is open
 - **Privacy & telemetry**: known telemetry components, crash reporters among dependencies, sandbox network access, and for each tracker whether to uninstall it or turn it off
 - **Network**: live outgoing connections per program, with tracking/analytics servers flagged, plus ports open to your network
 - **Startup**: login apps and system/user services with on/off switches and advice on what's safe to turn off

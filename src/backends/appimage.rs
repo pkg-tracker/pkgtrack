@@ -563,6 +563,18 @@ pub fn details(pkg: &Package) -> Details {
         d.location.push(real);
     }
     d.location.extend(pkg.extra.split('\t').filter(|l| !l.is_empty()).map(String::from));
+    let real = canonical(&pkg.id);
+    if needs_root(&real) {
+        if packaged_file(&real) {
+            d.blocked = Some(format!("{real} is part of an installed package. Uninstall that package instead."));
+        } else {
+            d.delete_files.push(real);
+            d.remove_warning = Some(
+                "It is in a folder only the administrator can change, so it is deleted permanently (not moved to the Trash)."
+                    .into(),
+            );
+        }
+    }
     // AppImages run from a temporary mount; the runtime exports $APPIMAGE.
     let needle = format!("APPIMAGE={}", pkg.id);
     d.running = crate::procs::running_matching(|exe, _| exe.starts_with("/tmp/.mount_") || exe == pkg.id)
@@ -620,8 +632,21 @@ pub(crate) fn refresh_menus(dirs: &std::collections::BTreeSet<PathBuf>) {
     let _ = Command::new("gtk-update-icon-cache").args(["-q", "-t", &format!("{}/.local/share/icons/hicolor", home())]).output();
 }
 
+/// Is this file in a folder the user can't change (so removing it needs a password)?
+fn needs_root(path: &str) -> bool {
+    Path::new(path).parent().is_some_and(|d| !Command::new("test").arg("-w").arg(d).status().is_ok_and(|s| s.success()))
+}
+
+fn packaged_file(path: &str) -> bool {
+    !super::manual::packaged(&[path.to_string()]).is_empty()
+}
+
 pub fn remove(pkg: &Package) -> Result<String> {
     let real = canonical(&pkg.id);
+    let as_root = Path::new(&real).is_file() && is_appimage(&real) && needs_root(&real);
+    if as_root && packaged_file(&real) {
+        bail!("{real} is part of an installed package. Uninstall that package instead.");
+    }
     let targets: Vec<String> = [pkg.id.clone(), real.clone()].into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     // Find every launcher first, while the file still exists.
     let mut launchers = launchers_for(&targets);
@@ -633,6 +658,11 @@ pub fn remove(pkg: &Package) -> Result<String> {
         }
     }
 
+    // First, so that cancelling the password prompt leaves everything as it was.
+    if as_root {
+        crate::backends::run_privileged(&["rm", "-f", "--", &real])?;
+    }
+
     // The app itself, plus every symlink pointing to it (in ~/Applications
     // or used by a launcher). Links are just deleted; the AppImage goes to the Trash.
     let mut aliases: std::collections::BTreeSet<String> = launchers.iter().filter_map(|(_, f)| appimage_of(f)).collect();
@@ -642,7 +672,7 @@ pub fn remove(pkg: &Package) -> Result<String> {
     }
     for a in &aliases {
         let link = std::fs::symlink_metadata(a).map(|m| m.file_type().is_symlink()).unwrap_or(false);
-        if link && *a != real && canonical(a) == real {
+        if link && *a != real && (canonical(a) == real || (as_root && *a == pkg.id)) {
             let _ = std::fs::remove_file(a);
         }
     }
@@ -654,7 +684,9 @@ pub fn remove(pkg: &Package) -> Result<String> {
         Ok(false)
     };
     // Only trash the target of a link if it really is an AppImage.
-    let trashed = if real == pkg.id || (Path::new(&real).is_file() && is_appimage(&real)) {
+    let trashed = if as_root {
+        false
+    } else if real == pkg.id || (Path::new(&real).is_file() && is_appimage(&real)) {
         trash(&real)?
     } else {
         false

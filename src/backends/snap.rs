@@ -96,6 +96,10 @@ pub fn details(pkg: &Package) -> Details {
     }
     d.used_by.sort();
     d.used_by.dedup();
+    let on_base: Vec<&str> = d.used_by.iter().filter_map(|u| u.strip_suffix(" (base)")).collect();
+    if !on_base.is_empty() {
+        d.blocked = Some(format!("Snap won't remove it while these snaps are built on it: {}. Uninstall them first.", on_base.join(", ")));
+    }
     if let Some(b) = base_of(&pkg.id) {
         d.depends_on.insert(0, format!("{b} (base)"));
     }

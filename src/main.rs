@@ -11,6 +11,7 @@ mod views;
 mod backends;
 mod model;
 mod procs;
+mod settings;
 mod telemetry;
 mod update;
 
@@ -224,6 +225,7 @@ pub fn main() -> iced::Result {
     iced::application(App::new, App::update, App::view)
         .title("Package Tracker")
         .theme(App::theme)
+        .scale_factor(|app| f32::from(app.settings.scale.0) / 100.0)
         .subscription(App::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1600.0, 1000.0),
@@ -267,6 +269,8 @@ fn cli_check(ids: &[String]) {
             println!("running: {:?}", d.running);
             println!("location: {:?}", d.location);
             println!("would_remove: {:?}", d.would_remove);
+            println!("blocked: {:?}\nwarning: {:?}", d.blocked, d.remove_warning);
+            println!("delete_files({}): {}", d.delete_files.len(), backends::manual::describe_files(&d.delete_files));
             for f in &d.telemetry {
                 println!("telemetry [{}] {} — {}", f.level.label(), f.title, f.detail.replace('\n', " | "));
             }
@@ -283,6 +287,26 @@ enum Tab {
     Startup,
     Sources,
     History,
+}
+
+/// A page of the Settings window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    View,
+    Configuration,
+}
+
+fn color_inputs(s: &settings::Settings) -> [String; 3] {
+    settings::Slot::ALL.map(|c| s.color(c).map(settings::hex).unwrap_or_default())
+}
+
+/// State of "Check for updates" in the About window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AboutCheck {
+    Idle,
+    Checking,
+    UpToDate,
+    Failed(String),
 }
 
 /// Which part of the Suggestions page is shown.
@@ -368,6 +392,18 @@ enum Message {
     Tick,
     OpenUrl(String),
     ShowAbout,
+    ShowSettings,
+    CloseSettings,
+    SetSettingsTab(SettingsTab),
+    PickTheme(Theme),
+    /// What was typed or clicked for one of the theme's colours; empty = the theme's own.
+    SetColor(settings::Slot, String),
+    SetScale(settings::Scale),
+    ResetView,
+    TogglePasswordOnce(bool),
+    /// "Check for updates" in the About window.
+    CheckAppUpdate,
+    AppUpdateAnswer(Result<Option<update::Release>, String>),
     ToggleOutput,
     ClearOutput,
     CopyOutput,
@@ -445,6 +481,14 @@ struct App {
     disclaimer: bool,
     /// The About window is open.
     about: bool,
+    about_check: AboutCheck,
+    /// The Settings window is open, on this tab.
+    settings_tab: Option<SettingsTab>,
+    settings: settings::Settings,
+    /// `settings` as a theme (built once per change, not per frame).
+    theme: Theme,
+    /// Colour fields as typed, in `Slot::ALL` order.
+    color_inputs: [String; 3],
     /// The Output panel at the bottom is open.
     show_output: bool,
     /// What commands printed, newest last (capped).
@@ -474,7 +518,6 @@ struct App {
     filter: Filter,
     show_libs: bool,
     sort: Sort,
-    dark: bool,
     selected: Option<Key>,
     /// Packages ticked for "Update selected".
     checked: HashSet<Key>,
@@ -505,6 +548,8 @@ fn check_updates(src: Source) -> Task<Message> {
 
 impl App {
     fn new() -> (Self, Task<Message>) {
+        let settings = settings::Settings::load();
+        backends::root::set_kept(settings.password_once);
         let sources = backends::detect();
         let app = App {
             tab: Tab::Installed,
@@ -531,6 +576,11 @@ impl App {
             app_update_check: update::enabled(),
             disclaimer: !update::disclaimer_accepted(),
             about: false,
+            about_check: AboutCheck::Idle,
+            settings_tab: None,
+            theme: settings.build_theme(),
+            color_inputs: color_inputs(&settings),
+            settings,
             show_output: false,
             output: Vec::new(),
             suggestions: None,
@@ -555,7 +605,6 @@ impl App {
             filter: Filter::All,
             show_libs: false,
             sort: Sort::Name,
-            dark: true,
             selected: None,
             checked: HashSet::new(),
             details: None,
@@ -576,10 +625,14 @@ impl App {
     }
 
     fn theme(&self) -> Theme {
-        if self.dark {
-            Theme::CatppuccinMocha
-        } else {
-            Theme::CatppuccinLatte
+        self.theme.clone()
+    }
+
+    /// Apply and save what was changed in Settings.
+    fn settings_changed(&mut self) {
+        self.theme = self.settings.build_theme();
+        if let Err(e) = self.settings.save() {
+            self.status = Some((false, format!("Could not save settings: {e}")));
         }
     }
 
@@ -631,6 +684,11 @@ impl App {
         if self.about {
             subs.push(iced::keyboard::listen().filter_map(|event| match event {
                 iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. } => Some(Message::CloseAbout),
+                _ => None,
+            }));
+        } else if self.settings_tab.is_some() {
+            subs.push(iced::keyboard::listen().filter_map(|event| match event {
+                iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), .. } => Some(Message::CloseSettings),
                 _ => None,
             }));
         } else if self.popup.is_some() {
@@ -803,7 +861,48 @@ impl App {
             }
             Message::ToggleLibs(b) => self.show_libs = b,
             Message::SetSort(s) => self.sort = s,
-            Message::ToggleTheme => self.dark = !self.dark,
+            Message::ToggleTheme => {
+                let other = self.settings.other_theme.clone();
+                return self.update(Message::PickTheme(other));
+            }
+            Message::ShowSettings => {
+                self.color_inputs = color_inputs(&self.settings);
+                self.settings_tab = Some(SettingsTab::View);
+            }
+            Message::CloseSettings => self.settings_tab = None,
+            Message::SetSettingsTab(t) => self.settings_tab = Some(t),
+            Message::PickTheme(t) => {
+                self.settings.pick_theme(t);
+                self.color_inputs = color_inputs(&self.settings);
+                self.settings_changed();
+            }
+            Message::SetColor(slot, typed) => {
+                let color = settings::parse_hex(&typed);
+                // Half-typed colours change nothing yet.
+                if color.is_some() || typed.trim().is_empty() {
+                    self.settings.set_color(slot, color);
+                    self.settings_changed();
+                }
+                self.color_inputs[slot as usize] = typed;
+            }
+            Message::SetScale(s) => {
+                self.settings.scale = s;
+                self.settings_changed();
+            }
+            Message::ResetView => {
+                self.settings.reset_view();
+                self.color_inputs = color_inputs(&self.settings);
+                self.settings_changed();
+            }
+            Message::TogglePasswordOnce(on) => {
+                self.settings.password_once = on;
+                backends::root::set_kept(on);
+                self.settings_changed();
+                if !on {
+                    // Close the open session now; may wait for a command, so not here.
+                    return Task::perform(blocking(backends::root::end), |_| Message::Tick);
+                }
+            }
             Message::ShowMore => self.limit += PAGE,
             Message::DismissStatus => self.status = None,
             Message::Select(key) => {
@@ -899,12 +998,33 @@ impl App {
             }
             Message::HistoryMore => self.history_limit += 100,
             Message::AppUpdateChecked(r) => match r {
-                Ok(rel) => self.app_update = rel,
+                Ok(Some(rel)) => self.app_update = Some(rel),
+                Ok(None) => {}
                 // Offline or GitHub unreachable: not worth bothering the user.
                 Err(e) => eprintln!("update check failed: {e}"),
             },
             Message::CloseAppUpdate => self.app_update = None,
-            Message::ShowAbout => self.about = true,
+            Message::ShowAbout => {
+                self.about = true;
+                if self.about_check != AboutCheck::Checking {
+                    self.about_check = AboutCheck::Idle;
+                }
+            }
+            Message::CheckAppUpdate => {
+                self.about_check = AboutCheck::Checking;
+                return Task::perform(blocking(|| update::check_now().map_err(|e| e.to_string())), Message::AppUpdateAnswer);
+            }
+            Message::AppUpdateAnswer(r) => match r {
+                Ok(Some(rel)) => {
+                    // The "new version" window takes the place of About.
+                    self.about_check = AboutCheck::Idle;
+                    self.about = false;
+                    self.popup = None;
+                    self.app_update = Some(rel);
+                }
+                Ok(None) => self.about_check = AboutCheck::UpToDate,
+                Err(e) => self.about_check = AboutCheck::Failed(e),
+            },
             Message::ToggleOutput => self.show_output = !self.show_output,
             Message::ClearOutput => self.output.clear(),
             Message::CopyOutput => return iced::clipboard::write(self.output.join("\n")),
@@ -1282,6 +1402,7 @@ impl App {
             // First launch: nothing else until the risk notice is confirmed.
             _ if self.disclaimer => modal(base.into(), self.disclaimer_view(), Message::Tick),
             _ if self.about => modal(base.into(), self.about_view(), Message::CloseAbout),
+            _ if self.settings_tab.is_some() => modal(base.into(), self.settings_view(), Message::CloseSettings),
             (Some(key), _) => modal(base.into(), self.popup_view(key), Message::ClosePopup),
             (None, Some(rel)) => modal(base.into(), self.app_update_view(rel), Message::CloseAppUpdate),
             (None, None) => base.into(),
@@ -1412,7 +1533,7 @@ impl App {
             })
             .push(Space::new().height(14));
         if let Some(side) = self.extra_sidebar() {
-            return self.sidebar_frame(col.push(side).push(Space::new().height(Length::Fill)));
+            return self.sidebar_frame(col.push(side));
         }
         if self.tab == Tab::Install {
             return self.search_sidebar(col);
@@ -1422,7 +1543,7 @@ impl App {
                 .push(muted("Suggestions look at your whole system: telemetry you can turn off, apps installed twice, and leftovers that are safe to clean up.".into()).size(12))
                 .push(Space::new().height(10))
                 .push(muted("Every removal shows what it affects and asks before doing anything.".into()).size(12))
-                .push(Space::new().height(Length::Fill));
+                ;
             return self.sidebar_frame(col);
         }
         col = col
@@ -1473,36 +1594,47 @@ impl App {
                 },
             );
         }
-        col = col.push(Space::new().height(Length::Fill));
         for (s, e) in &self.errors {
             col = col.push(text(format!("{}: {}", s.short(), e)).size(11).style(text::danger));
         }
         self.sidebar_frame(col)
     }
 
+    /// The sidebar: `col` scrolls if it doesn't fit, and the buttons below
+    /// always stay in reach (with large text, Settings is the way back).
     fn sidebar_frame<'a>(&'a self, col: Column<'a, Message>) -> Element<'a, Message> {
-        let col = col.push(
-            button(text(if self.show_output { "Hide output" } else { "Show output" }).size(13))
-                .on_press(Message::ToggleOutput)
+        let item = |label: &'static str, msg: Message, help: &'static str| {
+            button(text(label).size(13).width(Length::Fill).center())
+                .on_press(msg)
                 .style(button::secondary)
                 .width(Length::Fill)
-                .tip("A panel at the bottom with the commands Package Tracker runs and what they print"),
-        );
-        let col = col.push(
-            button(text("About").size(13))
-                .on_press(Message::ShowAbout)
-                .style(button::secondary)
-                .width(Length::Fill)
-                .tip("Version, who makes Package Tracker, and what it does"),
-        );
-        let col = col.push(
-            button(text(if self.dark { "Light theme" } else { "Dark theme" }).size(13))
-                .on_press(Message::ToggleTheme)
-                .style(button::secondary)
-                .width(Length::Fill).tip("Switch between dark and light colours"),
-        );
-        container(col)
-            .padding(18)
+                .padding([6, 4])
+                .tip(help)
+        };
+        let buttons = column![
+            row![
+                item("Settings", Message::ShowSettings, "Theme, colors, size, and how often to ask for your password"),
+                item("About", Message::ShowAbout, "Version, who makes Package Tracker, and what it does"),
+            ]
+            .spacing(6),
+            row![
+                item(
+                    if self.show_output { "Hide output" } else { "Show output" },
+                    Message::ToggleOutput,
+                    "A panel at the bottom with the commands Package Tracker runs and what they print",
+                ),
+                item(
+                    if settings::is_dark(&self.theme) { "Light theme" } else { "Dark theme" },
+                    Message::ToggleTheme,
+                    "Switch between dark and light colors",
+                ),
+            ]
+            .spacing(6),
+        ]
+        .spacing(6);
+        let body = scrollable(container(col).padding(iced::Padding { right: 12.0, ..Default::default() })).height(Length::Fill);
+        container(column![body, container(buttons).padding(iced::Padding { right: 12.0, ..Default::default() })].spacing(10))
+            .padding(iced::Padding { top: 18.0, right: 6.0, bottom: 18.0, left: 18.0 })
             .width(Length::Fixed(250.0))
             .height(Length::Fill)
             .style(|t: &Theme| container::Style {
@@ -1707,16 +1839,19 @@ impl App {
                     .style(button::success)
                     .on_press_maybe((!busy && !snap_blocked).then_some(Message::Update)).tip("Install the newer version (asks for your password)"),
             );
+        } else if matches!(p.source, Source::AppImage | Source::Manual) {
+            actions = actions.push(container(muted("Not checked for updates".into()).size(13)).padding([9, 0]));
         } else if !self.checking.contains(&p.source) {
             actions = actions.push(container(muted("Up to date".into()).size(13)).padding([9, 0]));
         } else {
             actions = actions.push(container(muted("Checking for updates…".into()).size(13)).padding([9, 0]));
         }
+        let blocked = self.details.as_ref().is_some_and(|d| d.blocked.is_some());
         actions = actions.push(space::horizontal()).push(
             button(text("Uninstall").size(14))
                 .padding([9, 16])
                 .style(button::danger)
-                .on_press_maybe((!busy && !self.confirm_remove).then_some(Message::AskRemove)).tip("Remove this package. You will see what else is affected and confirm first."),
+                .on_press_maybe((!busy && !blocked && !self.confirm_remove).then_some(Message::AskRemove)).tip(if blocked { "Package Tracker can't remove this app; the reason is shown here" } else { "Remove this package. You will see what else is affected and confirm first." }),
         );
         col = col.push(actions);
 
@@ -1764,7 +1899,7 @@ impl App {
             ));
         }
 
-        if self.confirm_remove {
+        if self.confirm_remove && !blocked {
             let mut c = Column::new().spacing(8).push(text(format!("Remove {}?", p.name)).font(BOLD).size(15));
             if let Some(w) = &d.would_remove {
                 if w.len() > 1 {
@@ -1773,6 +1908,13 @@ impl App {
                 }
             } else if !d.used_by.is_empty() {
                 c = c.push(text(format!("{} installed package(s) depend on it and may stop working or be removed.", d.used_by.len())).size(13));
+            }
+            if let Some(w) = &d.remove_warning {
+                c = c.push(text(format!("Warning: {w}")).size(13));
+            }
+            if !d.delete_files.is_empty() {
+                c = c.push(text("These files will be permanently deleted as administrator:").size(13));
+                c = c.push(muted(d.delete_files.join("\n")).size(12));
             }
             if !d.running.is_empty() {
                 c = c.push(text(format!("It is running right now ({} process(es)).", d.running.len())).size(13));
@@ -1839,7 +1981,7 @@ impl App {
         col = col
             .push(Space::new().height(14))
             .push(muted("Tip: Flatpak and Snap apps run sandboxed. Native packages (deb/rpm/pacman) integrate best with the system.".into()).size(11))
-            .push(Space::new().height(Length::Fill));
+            ;
         for (s, e) in &self.search_errors {
             col = col.push(text(format!("{}: {}", s.short(), e)).size(11).style(text::danger));
         }
@@ -2237,11 +2379,12 @@ impl App {
                 confirm: Some(q),
             };
             confirm = self.confirm_box(&action);
+            let blocked = m.blocked;
             r = r.push(
                 button(text("Uninstall").size(12))
                     .style(button::danger)
-                    .on_press_maybe((!busy && confirm.is_none()).then(|| Message::RunAction(action)))
-                    .tip("Remove this package (you confirm first)"),
+                    .on_press_maybe((!busy && !blocked && confirm.is_none()).then(|| Message::RunAction(action)))
+                    .tip(if blocked { "Package Tracker can't remove this app; the reason is shown here" } else { "Remove this package (you confirm first)" }),
             );
         }
         let mut c = Column::new().spacing(2).push(r);
@@ -2808,6 +2951,56 @@ mod tests {
         assert!(app.app_update.is_none());
         let _ = app.update(Message::AppUpdateChecked(Err("offline".into())));
         assert!(app.app_update.is_none() && app.status.is_none(), "offline must stay silent");
+    }
+
+    #[test]
+    fn settings_change_the_look_and_password_mode() {
+        use settings::{Scale, Slot};
+        let (mut app, _) = App::new();
+        app.disclaimer = false;
+        assert!(!app.settings.password_once, "asking every time is the default");
+        let _ = app.update(Message::ShowSettings);
+        let _ = app.view();
+        let _ = app.update(Message::PickTheme(Theme::Nord));
+        assert_eq!(app.theme(), Theme::Nord);
+        let _ = app.update(Message::SetColor(Slot::Accent, "#fe64".into()));
+        assert_eq!(app.theme(), Theme::Nord, "a half-typed colour changes nothing");
+        let _ = app.view();
+        let _ = app.update(Message::SetColor(Slot::Accent, "#fe640b".into()));
+        assert_eq!(settings::hex(app.theme().palette().primary), "#fe640b");
+        let _ = app.update(Message::SetColor(Slot::Accent, String::new()));
+        assert_eq!(app.theme(), Theme::Nord);
+        let _ = app.update(Message::SetScale(Scale(125)));
+        let _ = app.update(Message::SetSettingsTab(SettingsTab::Configuration));
+        let _ = app.view();
+        let _ = app.update(Message::TogglePasswordOnce(true));
+        assert!(app.settings.password_once && backends::root::kept());
+        let _ = app.update(Message::ResetView);
+        assert!(app.settings.password_once && app.settings.scale == Scale(100), "resetting the look keeps the rest");
+        let _ = app.update(Message::TogglePasswordOnce(false));
+        assert!(!backends::root::kept());
+        let _ = app.update(Message::CloseSettings);
+        assert!(app.settings_tab.is_none());
+    }
+
+    #[test]
+    fn about_checks_for_updates() {
+        let (mut app, _) = App::new();
+        app.disclaimer = false;
+        let _ = app.update(Message::ShowAbout);
+        let _ = app.update(Message::CheckAppUpdate);
+        assert_eq!(app.about_check, AboutCheck::Checking);
+        let _ = app.view();
+        let _ = app.update(Message::AppUpdateAnswer(Err("offline".into())));
+        assert_eq!(app.about_check, AboutCheck::Failed("offline".into()), "the user asked, so errors are shown");
+        let _ = app.view();
+        let _ = app.update(Message::AppUpdateAnswer(Ok(None)));
+        assert_eq!(app.about_check, AboutCheck::UpToDate);
+        let _ = app.view();
+        let rel = update::Release { version: "9.9.9".into(), url: "https://example.com".into(), notes: String::new() };
+        let _ = app.update(Message::AppUpdateAnswer(Ok(Some(rel))));
+        assert!(!app.about && app.app_update.is_some(), "the new version window replaces About");
+        let _ = app.view();
     }
 
     #[test]

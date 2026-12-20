@@ -61,14 +61,26 @@ pub fn verdict(p: &Package, d: &Details, duplicates: usize) -> Verdict {
             reasons: vec!["Marked essential/required by your distribution.".into()],
         };
     }
-    if p.source == Source::Manual {
-        if let Some(why) = backends::manual::cant_remove(&p.id) {
-            let mut reasons = vec![why];
-            if duplicates > 0 {
-                reasons.push("Another copy is installed from a different source (see Suggestions → Duplicates).".into());
-            }
-            return Verdict { risk: Risk::Caution, headline: "Installed by hand; remove it the way you installed it.".into(), reasons };
+    let other_copy = || "Another copy is installed from a different source (see Suggestions → Duplicates).".to_string();
+    if let Some(why) = &d.blocked {
+        let mut reasons = vec![why.clone()];
+        if duplicates > 0 {
+            reasons.push(other_copy());
         }
+        return Verdict { risk: Risk::Caution, headline: "Package Tracker can't remove this.".into(), reasons };
+    }
+    if let Some(w) = &d.remove_warning {
+        let mut reasons = vec![w.clone()];
+        if !d.delete_files.is_empty() {
+            reasons.push(format!("Will delete: {}.", backends::manual::describe_files(&d.delete_files)));
+        }
+        if !d.running.is_empty() {
+            reasons.push("It is running right now. Close it first.".into());
+        }
+        if duplicates > 0 {
+            reasons.push(other_copy());
+        }
+        return Verdict { risk: Risk::Caution, headline: "No package manager tracks this app. Check what will be removed first.".into(), reasons };
     }
 
     // Packages that would go away together with it.
@@ -519,6 +531,8 @@ pub fn update_selected_action(pkgs: &[&Package]) -> Option<Action> {
 
 #[derive(Debug, Clone)]
 pub struct Member {
+    /// It can't be removed (the verdict says why).
+    pub blocked: bool,
     pub pkg: Package,
     pub verdict: Verdict,
     pub running: bool,
@@ -758,7 +772,7 @@ pub fn scan(all: Vec<Package>, sources: Vec<Source>) -> Suggestions {
     let member = |p: &Package| -> Member {
         let d = info.get(&(p.source, p.id.clone())).copied().cloned().unwrap_or_default();
         let dup = dup_ids.contains(&(p.source, p.id.clone())) as usize;
-        Member { verdict: verdict(p, &d, dup), running: !d.running.is_empty(), pkg: p.clone(), keep: false, note: String::new() }
+        Member { blocked: d.blocked.is_some(), verdict: verdict(p, &d, dup), running: !d.running.is_empty(), pkg: p.clone(), keep: false, note: String::new() }
     };
 
     let unused: Vec<Unused> = unused_candidates
