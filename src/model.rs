@@ -83,6 +83,12 @@ pub struct Details {
     pub telemetry: Vec<crate::telemetry::Finding>,
     /// Result of a dry-run removal, if the backend supports it.
     pub would_remove: Option<Vec<String>>,
+    /// Files deleted as administrator on removal (apps no package manager tracks).
+    pub delete_files: Vec<String>,
+    /// What to check before removing an app no package manager tracks.
+    pub remove_warning: Option<String>,
+    /// Why it can't be removed at all, if so; Uninstall is then disabled.
+    pub blocked: Option<String>,
     /// Result of a dry-run install (packages that would be pulled in).
     pub would_install: Option<Vec<String>>,
     /// Flatpak sandbox permission switches.

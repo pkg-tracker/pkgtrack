@@ -1,7 +1,7 @@
 //! Checks GitHub for a newer release of Package Tracker itself.
 //!
-//! One HTTPS request to the GitHub releases API at startup; nothing about the
-//! machine is sent. Users can turn it off in the sidebar (or with
+//! One HTTPS request to the GitHub releases API at startup, and one whenever the
+//! user presses "Check for updates" in About; nothing about the machine is sent. Users can turn it off in the sidebar (or with
 //! PKGTRACK_NO_UPDATE_CHECK=1), and can skip a specific version.
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ pub struct Release {
     pub notes: String,
 }
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -109,11 +109,18 @@ fn parse_release(json: &str) -> Result<Release> {
     Ok(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), url, notes: notes.trim().to_string() })
 }
 
-/// Latest release, if it is newer than this build and not skipped by the user.
+/// The startup check: a newer release, unless the user turned the check off
+/// or skipped that version.
 pub fn check() -> Result<Option<Release>> {
     if !enabled() {
         return Ok(None);
     }
+    Ok(check_now()?.filter(|rel| skipped().as_deref() != Some(rel.version.as_str())))
+}
+
+/// The user asked: look even if the startup check is off, and show a release
+/// they skipped before.
+pub fn check_now() -> Result<Option<Release>> {
     let api = format!("https://api.github.com/repos/{}/releases/latest", repo());
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
     let body = match agent
@@ -129,8 +136,7 @@ pub fn check() -> Result<Option<Release>> {
         Err(e) => return Err(e.into()),
     };
     let rel = parse_release(&body)?;
-    let wanted = is_newer(&rel.version, CURRENT) && skipped().as_deref() != Some(rel.version.as_str());
-    Ok(wanted.then_some(rel))
+    Ok(is_newer(&rel.version, CURRENT).then_some(rel))
 }
 
 #[cfg(test)]

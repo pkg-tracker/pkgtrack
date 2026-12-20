@@ -78,12 +78,19 @@ pub fn details(pkg: &Package) -> Details {
     // Who uses this runtime?
     if let Ok(out) = run("flatpak", &["list", "--app", "--columns=application,runtime"], &[]) {
         let rt = r.trim_start_matches("runtime/");
+        let mut needed_by = Vec::new();
         for l in out.lines() {
             if let Some((app, runtime)) = l.split_once('\t') {
+                if runtime.trim() == rt {
+                    needed_by.push(app);
+                }
                 if runtime.trim() == rt || (pkg.kind == Kind::Runtime && runtime.starts_with(&format!("{}/", pkg.id))) {
                     d.used_by.push(app.to_string());
                 }
             }
+        }
+        if !needed_by.is_empty() {
+            d.blocked = Some(format!("Flatpak won't remove it while these apps need it: {}. Uninstall them first.", needed_by.join(", ")));
         }
     }
     if let Ok(out) = run("flatpak", &["info", &format!("--{}", installation(pkg)), r], &[]) {

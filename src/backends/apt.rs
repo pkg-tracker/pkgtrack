@@ -153,6 +153,10 @@ pub fn details(pkg: &Package) -> Details {
 
     // Dry run: what would actually be removed along with it.
     if let Ok(out) = run("apt-get", &["-s", "remove", &pkg.id], &[100]) {
+        // apt-get refuses these with -y, whatever the user confirms.
+        if out.contains("essential packages will be removed") {
+            d.blocked = Some("APT refuses to remove this, because your system can't work without it.".into());
+        }
         d.would_remove = Some(
             out.lines()
                 .filter_map(|l| l.strip_prefix("Remv "))
