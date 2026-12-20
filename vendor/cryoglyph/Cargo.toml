@@ -1,0 +1,21 @@
+# cryoglyph 0.1.0 from crates.io with one change: lru 0.16 -> 0.19, because
+# lru before 0.18.2 has a use-after-free (RUSTSEC-2026-0253). src/ is unmodified;
+# examples, benches and their dev-dependencies are left out.
+# Remove this copy, and [patch.crates-io] in the app's Cargo.toml, once iced
+# uses a cryoglyph release with a fixed lru.
+[package]
+name = "cryoglyph"
+description = "Fast, simple 2D text rendering for wgpu. A fork of glyphon for iced."
+version = "0.1.0"
+edition = "2024"
+authors = ["Héctor Ramón Jiménez <hector@hecrj.dev>"]
+repository = "https://github.com/iced-rs/cryoglyph"
+license = "MIT OR Apache-2.0 OR Zlib"
+publish = false
+
+[dependencies]
+cosmic-text = "0.15"
+etagere = "0.2"
+lru = { version = "0.19", default-features = false }
+rustc-hash = "2"
+wgpu = { version = "27", default-features = false, features = ["wgsl"] }
